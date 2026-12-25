@@ -1,0 +1,10 @@
+# Retain the exact 0.6.0 runtime used when the VOD recovery issue was reproduced.
+# Only the reviewed stream manager changes in this deployment image.
+FROM docker.io/sparkison/m3u-proxy@sha256:38f8733356612269a49ef7e5c975fc8a25337ad81a75c3f391e9810c32c9a161
+
+ARG GIT_COMMIT
+LABEL org.opencontainers.image.source="https://github.com/djrarky/m3u-proxy" \
+    org.opencontainers.image.revision="${GIT_COMMIT}" \
+    org.opencontainers.image.version="0.6.0-vod-resume"
+
+COPY src/stream_manager.py /app/src/stream_manager.py
