@@ -59,6 +59,8 @@ async def test_reconnect_without_an_initial_range_continues_at_the_next_byte(
 ):
     requests = []
     interrupted = InterruptedBody(CHUNKS[0], failure)
+    # Fixed VOD without a validator must verify one chunk at the join.
+    start = 0 if url == MOVIE else 32768
 
     def provider(request):
         requests.append(request.headers.get("range"))
@@ -68,17 +70,19 @@ async def test_reconnect_without_an_initial_range_continues_at_the_next_byte(
             )
         return httpx.Response(
             206,
-            content=b"".join(CHUNKS[1:]),
-            headers={"Content-Range": f"bytes 32768-{len(BODY) - 1}/{len(BODY)}"},
+            content=BODY[start:],
+            headers={"Content-Range": f"bytes {start}-{len(BODY) - 1}/{len(BODY)}"},
         )
 
     set_provider(manager, provider)
     sid = await manager.get_or_create_stream(url)
     response = await manager.stream_continuous_direct(sid, "player")
     assert b"".join([chunk async for chunk in response.body_iterator]) == BODY
-    assert requests == [None, f"bytes=32768-{len(BODY) - 1}"]
+    assert requests == [None, f"bytes={start}-{len(BODY) - 1}"]
     assert response.status_code == 200
     assert int(response.headers["content-length"]) == len(BODY)
+    assert manager.clients["player"].bytes_served == len(BODY)
+    assert manager.streams[sid].total_bytes_served == len(BODY)
     assert interrupted.closed
 
 
@@ -159,9 +163,9 @@ async def test_an_incorrect_resume_is_closed_without_reading_or_forwarding_it(
             return httpx.Response(
                 200,
                 stream=InterruptedBody(CHUNKS[0], httpx.RemoteProtocolError),
-                headers={"Content-Length": str(len(BODY))},
+                headers={"Content-Length": str(len(BODY)), "ETag": '"v1"'},
             )
-        return httpx.Response(status, stream=wrong, headers=headers)
+        return httpx.Response(status, stream=wrong, headers={**headers, "ETag": '"v1"'})
 
     set_provider(manager, provider)
     sid = await manager.get_or_create_stream(MOVIE)
@@ -214,9 +218,8 @@ async def test_a_growing_catchup_file_can_resume_without_replaying_or_extending_
     "initial_range, initial_status",
     [(None, 200), (None, 206), ("bytes=32768-131071", 206)],
 )
-@pytest.mark.parametrize("resumed_etag", ['"v1"', None])
 async def test_fixed_vod_resumes_with_its_initial_strong_etag(
-    manager, url, initial_range, initial_status, resumed_etag
+    manager, url, initial_range, initial_status
 ):
     requests = []
     start = 32768 if initial_range else 0
@@ -234,9 +237,10 @@ async def test_fixed_vod_resumes_with_its_initial_strong_etag(
                     "ETag": '"v1"',
                 },
             )
-        headers = {"Content-Range": f"bytes {start + 32768}-{end}/{len(BODY)}"}
-        if resumed_etag is not None:
-            headers["ETag"] = resumed_etag
+        headers = {
+            "Content-Range": f"bytes {start + 32768}-{end}/{len(BODY)}",
+            "ETag": '"v1"',
+        }
         return httpx.Response(206, content=BODY[start + 32768 :], headers=headers)
 
     set_provider(manager, provider)
@@ -249,8 +253,8 @@ async def test_fixed_vod_resumes_with_its_initial_strong_etag(
 
 
 @pytest.mark.parametrize("initial_status", [200, 206])
-@pytest.mark.parametrize("resumed_etag", ['"v2"', 'W/"v1"', '"V1"', ""])
-async def test_conflicting_vod_etag_is_rejected_before_reading_the_resume(
+@pytest.mark.parametrize("resumed_etag", [None, '"v2"', 'W/"v1"', '"V1"', ""])
+async def test_missing_or_conflicting_vod_etag_is_rejected_before_reading_the_resume(
     manager, monkeypatch, initial_status, resumed_etag
 ):
     requests = []
@@ -287,15 +291,13 @@ async def test_conflicting_vod_etag_is_rejected_before_reading_the_resume(
                     "ETag": '"v1"',
                 },
             )
-        return httpx.Response(
-            206,
-            stream=replacement,
-            headers={
-                "Content-Range": f"bytes 131072-{size - 1}/{size}",
-                "Content-Length": str(size - 131072),
-                "ETag": resumed_etag,
-            },
-        )
+        headers = {
+            "Content-Range": f"bytes 131072-{size - 1}/{size}",
+            "Content-Length": str(size - 131072),
+        }
+        if resumed_etag is not None:
+            headers["ETag"] = resumed_etag
+        return httpx.Response(206, stream=replacement, headers=headers)
 
     set_provider(manager, provider)
     sid = await manager.get_or_create_stream(MOVIE)
@@ -331,9 +333,9 @@ async def test_missing_weak_or_malformed_etag_is_not_used_for_if_range(
             )
         return httpx.Response(
             206,
-            content=b"".join(CHUNKS[1:]),
+            content=BODY,
             headers={
-                "Content-Range": f"bytes 32768-{len(BODY) - 1}/{len(BODY)}",
+                "Content-Range": f"bytes 0-{len(BODY) - 1}/{len(BODY)}",
                 "ETag": '"v2"',
             },
         )
@@ -342,7 +344,207 @@ async def test_missing_weak_or_malformed_etag_is_not_used_for_if_range(
     sid = await manager.get_or_create_stream(MOVIE)
     response = await manager.stream_continuous_direct(sid, "player")
     assert b"".join([chunk async for chunk in response.body_iterator]) == BODY
-    assert requests == [(None, None), (f"bytes=32768-{len(BODY) - 1}", None)]
+    assert requests == [(None, None), (f"bytes=0-{len(BODY) - 1}", None)]
+
+
+@pytest.mark.parametrize("initial_status", [200, 206])
+@pytest.mark.parametrize("changed_at", [0, 32767])
+async def test_untagged_replacement_is_stopped_at_the_last_delivered_byte(
+    manager, monkeypatch, initial_status, changed_at
+):
+    requests = []
+    events = []
+    size = 524288
+    partial = b"A" * 131089  # HTTPX delivered four complete chunks.
+
+    async def record_event(kind, stream_id, data):
+        if kind == "STREAM_FAILED":
+            events.append((data["reason"], data["bytes_served"]))
+
+    monkeypatch.setattr(manager, "_emit_event", record_event)
+
+    def provider(request):
+        requests.append((request.headers.get("range"), request.headers.get("if-range")))
+        if len(requests) == 1:
+            headers = {"Content-Length": str(size)}
+            if initial_status == 206:
+                headers["Content-Range"] = f"bytes 0-{size - 1}/{size}"
+            return httpx.Response(
+                initial_status,
+                stream=InterruptedBody(partial, httpx.RemoteProtocolError),
+                headers=headers,
+            )
+        start = int(request.headers["range"].split("=")[1].split("-")[0])
+        return httpx.Response(
+            206,
+            content=b"A" * changed_at + b"B" * (size - start - changed_at),
+            headers={"Content-Range": f"bytes {start}-{size - 1}/{size}"},
+        )
+
+    set_provider(manager, provider)
+    sid = await manager.get_or_create_stream(MOVIE)
+    response = await manager.stream_continuous_direct(sid, "player")
+    assert (
+        b"".join([chunk async for chunk in response.body_iterator]) == partial[:131072]
+    )
+    assert requests == [(None, None), ("bytes=98304-524287", None)]
+    assert events == [("invalid_vod_resume", 131072)]
+    assert "player" not in manager.clients
+
+
+@pytest.mark.parametrize(
+    "initial_range, end",
+    [("bytes=19-131061", 131061), ("bytes=-131053", len(BODY) - 1)],
+)
+async def test_untagged_seeks_verify_the_latest_chunk_on_each_retry(
+    manager, initial_range, end
+):
+    requests = []
+    start = 19
+
+    def provider(request):
+        requests.append(request.headers["range"])
+        # The second connection breaks during the check. The third delivers
+        # another chunk, so the last request must check a different offset.
+        offset = start if len(requests) < 4 else start + 32768
+        headers = {"Content-Range": f"bytes {offset}-{end}/{len(BODY)}"}
+        if len(requests) < 4:
+            size = [32768, 1703, 65536][len(requests) - 1]
+            return httpx.Response(
+                206,
+                stream=InterruptedBody(BODY[offset : offset + size], httpx.ReadError),
+                headers=headers,
+            )
+        return httpx.Response(206, content=BODY[offset : end + 1], headers=headers)
+
+    set_provider(manager, provider)
+    sid = await manager.get_or_create_stream(SERIES)
+    response = await manager.stream_continuous_direct(
+        sid, "player", range_header=initial_range
+    )
+    assert (
+        b"".join([chunk async for chunk in response.body_iterator])
+        == BODY[start : end + 1]
+    )
+    assert requests == [
+        initial_range,
+        f"bytes={start}-{end}",
+        f"bytes={start}-{end}",
+        f"bytes={start + 32768}-{end}",
+    ]
+    assert manager.clients["player"].bytes_served == end - start + 1
+
+
+@pytest.mark.parametrize("body_length", [0, 16384, 32768, 32770])
+async def test_untagged_resume_requires_a_complete_overlap_and_new_data_within_bounds(
+    manager, body_length
+):
+    requests = []
+
+    class RecoveryBody(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield BODY[:body_length]
+
+        async def aclose(self):
+            self.closed = True
+
+    recovery = RecoveryBody()
+
+    def provider(request):
+        requests.append(request.headers.get("range"))
+        if len(requests) == 1:
+            return httpx.Response(
+                200, stream=InterruptedBody(CHUNKS[0], httpx.ReadError)
+            )
+        # No Content-Length. The response promises exactly one new byte.
+        return httpx.Response(
+            206, stream=recovery, headers={"Content-Range": "bytes 0-32768/*"}
+        )
+
+    set_provider(manager, provider)
+    sid = await manager.get_or_create_stream(MOVIE)
+    response = await manager.stream_continuous_direct(sid, "player")
+    assert b"".join([chunk async for chunk in response.body_iterator]) == CHUNKS[0]
+    assert requests == [None, "bytes=0-"]
+    assert recovery.closed
+    assert "player" not in manager.clients
+
+
+@pytest.mark.parametrize("initial_status", [200, 206])
+async def test_recovery_uses_the_served_interval_when_the_provider_ignores_a_seek(
+    manager, initial_status
+):
+    requests = []
+
+    def provider(request):
+        requests.append(request.headers["range"])
+        if len(requests) == 1:
+            return httpx.Response(
+                initial_status,
+                stream=InterruptedBody(BODY[:65536], httpx.ReadError),
+                headers={"Content-Length": str(len(BODY))},
+            )
+        return httpx.Response(
+            206,
+            content=BODY[32768:],
+            headers={"Content-Range": "bytes 32768-131071/131072"},
+        )
+
+    set_provider(manager, provider)
+    sid = await manager.get_or_create_stream(MOVIE)
+    response = await manager.stream_continuous_direct(
+        sid, "player", range_header="bytes=8192-"
+    )
+    actual = b"".join([chunk async for chunk in response.body_iterator])
+    if initial_status == 200:
+        assert actual == BODY
+        assert requests == ["bytes=8192-", "bytes=32768-131071"]
+    else:
+        # A 206 without a Content-Range gives no reliable starting position.
+        assert actual == BODY[:65536]
+        assert requests == ["bytes=8192-"]
+        assert "player" not in manager.clients
+
+
+@pytest.mark.parametrize("initial_status", [200, 206])
+@pytest.mark.parametrize("etag", [None, '"v1"'])
+async def test_fixed_vod_rejects_a_changed_total_even_when_the_range_fits(
+    manager, initial_status, etag
+):
+    requests = []
+    start = 32768 if initial_status == 206 else 0
+    end = len(BODY) - 1
+
+    def provider(request):
+        requests.append(request.headers.get("range"))
+        headers = {"ETag": etag} if etag else {}
+        if len(requests) == 1:
+            if initial_status == 206:
+                headers["Content-Range"] = f"bytes {start}-{end}/{len(BODY)}"
+            else:
+                headers["Content-Length"] = str(len(BODY))
+            return httpx.Response(
+                initial_status,
+                stream=InterruptedBody(BODY[start : start + 32768], httpx.ReadError),
+                headers=headers,
+            )
+        offset = start + 32768 if etag else start
+        headers["Content-Range"] = f"bytes {offset}-{end}/{len(BODY) + 1}"
+        return httpx.Response(206, content=BODY[offset:], headers=headers)
+
+    set_provider(manager, provider)
+    sid = await manager.get_or_create_stream(MOVIE)
+    response = await manager.stream_continuous_direct(
+        sid, "player", range_header="bytes=32768-" if initial_status == 206 else None
+    )
+    assert (
+        b"".join([chunk async for chunk in response.body_iterator])
+        == BODY[start : start + 32768]
+    )
+    assert len(requests) == 2
+    assert "player" not in manager.clients
 
 
 async def test_repeated_vod_recovery_retains_the_original_validator(manager):
@@ -352,9 +554,8 @@ async def test_repeated_vod_recovery_retains_the_original_validator(manager):
         requests.append((request.headers.get("range"), request.headers.get("if-range")))
         start = (len(requests) - 1) * 32768
         headers = {"Content-Range": f"bytes {start}-{len(BODY) - 1}/{len(BODY)}"}
-        if len(requests) == 1:
-            headers["ETag"] = '"v1"'
         if len(requests) < 3:
+            headers["ETag"] = '"v1"'
             headers["Content-Length"] = str(len(BODY) - start)
             return httpx.Response(
                 200 if len(requests) == 1 else 206,
